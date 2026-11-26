@@ -14,6 +14,37 @@ d3rmis decrypt taxes.pdf.d3r -k ~/vault.key        # -> taxes.pdf
 d3rmis encrypt x -o x.bin --kdf-memory 4096 --kdf-passes 12   # harder KDF
 ```
 
+## GUI
+
+```sh
+cargo build --release --workspace        # binary: target/release/d3rmis-gui
+```
+
+One window, four steps: file, passphrase, optional keyfile, output. Drop a
+file or click to choose one. The mode follows the extension (`.d3r` means
+decrypt) and can be switched in the header. The output never overwrites
+anything: if the default name is taken, a free one is chosen.
+
+The GUI uses the same library, file format and default KDF settings as the
+CLI. Files encrypted with non-default `--kdf-*` values must be decrypted with
+the CLI.
+
+- **Passphrase entry** does not use egui's text field, which copies its
+  contents every frame and keeps an undo history. A custom field takes key
+  events directly into the same locked, zeroizing buffer the CLI uses. It
+  supports append and backspace only, never copies, and does not show the
+  length.
+- **Fields are wiped** as soon as a job starts. The passphrase lives only
+  in the worker thread until the job ends.
+- **No screen-reader bridge (AccessKit) and no persistence:** the widget
+  tree is not published over D-Bus, and nothing is saved between runs
+  (no recent files, no window state).
+- **Closing or signalling** (SIGINT/SIGTERM/SIGHUP) cancels a running job,
+  waits for its partial output to be removed, then exits.
+
+Fonts: Montserrat (SIL Open Font License, `gui/assets/Montserrat-OFL.txt`),
+embedded in the binary.
+
 ## Design
 
 | Layer | Choice | Why |
@@ -45,9 +76,10 @@ d3rmis encrypt x -o x.bin --kdf-memory 4096 --kdf-passes 12   # harder KDF
 
 - All `unsafe` code (≈10 libc calls) is in `src/sys.rs`. The rest of the
   library is `#![deny(unsafe_code)]` and the binary is `#![forbid(unsafe_code)]`.
-- 10 direct dependencies, all RustCrypto plus `libc`, `getrandom` and
-  `unicode-normalization`. Argument parsing is hand-written, so there is no
-  clap. `Cargo.lock` pins exact versions: build with `--locked` and run
+- The CLI has 10 direct dependencies, all RustCrypto plus `libc`,
+  `getrandom` and `unicode-normalization`. The GUI is a separate workspace
+  crate, so its windowing stack (eframe, rfd) never enters the CLI build.
+  Argument parsing is hand-written, so there is no clap. `Cargo.lock` pins exact versions: build with `--locked` and run
   `cargo audit` periodically.
 - Release builds keep overflow checks on.
 
@@ -101,10 +133,14 @@ There is no such thing as absolute security. These limits are real:
 ## Tests
 
 ```sh
-cargo test
+cargo test --workspace
+python3 -m unittest -v test_d3rmis      # the Python implementation
 ```
 
-22 tests cover round trips at chunk boundaries, decryption of the reference
+The 22 core tests cover round trips at chunk boundaries, decryption of the reference
 fixtures, tampering at every position, truncation, appending, chunk
 reordering, header splicing, wrong passphrase/keyfile/KDF settings,
 no-overwrite (including dangling symlinks), symlink refusal and permissions.
+5 GUI tests render the real window headlessly and cover a full
+encrypt/decrypt round trip through the interface, validation, passphrase
+widget input, and cancelling a 3 GiB job with cleanup.

@@ -6,6 +6,9 @@ description = "Paranoid cascade file encryption (AES-256-GCM + ChaCha20-Poly1305
 license = "MIT OR Apache-2.0"
 publish = false
 
+[workspace]
+members = ["gui"]
+
 [dependencies]
 aes-gcm = { version = "0.11", default-features = false, features = ["aes", "alloc", "zeroize"] }
 chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc", "zeroize"] }

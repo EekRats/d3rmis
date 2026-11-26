@@ -1,0 +1,21 @@
+[package]
+name = "d3rmis-gui"
+version = "1.0.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[[bin]]
+name = "d3rmis-gui"
+path = "src/main.rs"
+
+[dependencies]
+d3rmis = { path = ".." }
+eframe = { version = "0.37", default-features = false, features = ["glow", "wayland", "x11", "clipboard"] }
+rfd = "0.18"
+zeroize = "1.9"
+unicode-normalization = "0.1"
+
+[dev-dependencies]
+egui_kittest = { version = "0.37", features = ["wgpu", "snapshot", "eframe"] }
+tempfile = "3"

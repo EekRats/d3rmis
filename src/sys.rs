@@ -49,6 +49,14 @@ pub fn install_signal_handlers() {
     }
 }
 
+/// Terminate immediately via `_exit(2)`: no atexit handlers, no C library
+/// teardown. Used by GUI front ends on a signal, where `process::exit` can
+/// race graphics drivers' destructors against a live render thread.
+pub fn exit_now(code: i32) -> ! {
+    // SAFETY: _exit never returns and is async-signal-safe.
+    unsafe { libc::_exit(code) }
+}
+
 /// Lock pages so they are never written to swap. Returns false if the
 /// RLIMIT_MEMLOCK budget is exhausted (the buffer still works, unlocked).
 pub fn mlock(buf: &[u8]) -> bool {
