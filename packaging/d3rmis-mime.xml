@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- d3rmis files contain no magic bytes by design, so only the extension identifies them. -->
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-d3rmis">
+    <comment>d3rmis encrypted file</comment>
+    <icon name="d3rmis"/>
+    <glob pattern="*.d3r"/>
+  </mime-type>
+</mime-info>

@@ -3,10 +3,29 @@
 Paranoid cascade file encryption, written in Rust. It is built on the audited
 RustCrypto crates and implements no cipher itself.
 
-```sh
-cargo build --release --locked           # binary: target/release/d3rmis
-cargo install --path . --locked          # or install to ~/.cargo/bin
+## Install
 
+```sh
+./install.sh                 # current user: ~/.local
+./install.sh --system        # all users: /usr/local (sudo only for copying)
+./install.sh --uninstall     # remove (add --system for a system install)
+```
+
+This builds both binaries with `--locked` and installs:
+
+- `d3rmis` (CLI) and `d3rmis-gui`
+- an app-menu entry with the icon (`packaging/d3rmis.svg`, plus PNGs from
+  16 to 512 px)
+- the `.d3r` file type, so double-clicking an encrypted file opens it in
+  d3rmis
+- for the current user with Nautilus: right-click any file, then
+  **Scripts ▸ d3rmis**
+
+Requires Rust (`rustup`). Building never runs as root.
+
+## Usage
+
+```sh
 d3rmis genpass                           # 160-bit random passphrase
 d3rmis genkey ~/vault.key                # optional 512-bit keyfile (second factor)
 d3rmis encrypt taxes.pdf -k ~/vault.key            # -> taxes.pdf.d3r
@@ -16,9 +35,7 @@ d3rmis encrypt x -o x.bin --kdf-memory 4096 --kdf-passes 12   # harder KDF
 
 ## GUI
 
-```sh
-cargo build --release --workspace        # binary: target/release/d3rmis-gui
-```
+`d3rmis-gui [FILE]`, or launch it from the app menu.
 
 One window, four steps: file, passphrase, optional keyfile, output. Drop a
 file or click to choose one. The mode follows the extension (`.d3r` means

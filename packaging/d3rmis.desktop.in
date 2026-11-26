@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=d3rmis
+GenericName=File Encryption
+Comment=Encrypt and decrypt files
+Exec="@BINDIR@/d3rmis-gui" %f
+Icon=d3rmis
+Terminal=false
+Categories=Utility;
+Keywords=encrypt;decrypt;encryption;crypto;password;
+MimeType=application/x-d3rmis;
+StartupNotify=true
+StartupWMClass=d3rmis

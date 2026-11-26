@@ -130,24 +130,7 @@ pub fn primitive(p: &Painter, kind: Primitive, r: Rect, fill: Option<Color32>, o
     }
 }
 
-/// 64x64 window icon: the three primitives on black.
+/// Window icon: the same artwork as the installed desktop icon.
 pub fn icon() -> egui::IconData {
-    const N: usize = 64;
-    let mut rgba = vec![0u8; N * N * 4];
-    for y in 0..N {
-        for x in 0..N {
-            let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
-            let c = if (fx - 20.0).powi(2) + (fy - 20.0).powi(2) <= 14.0f32.powi(2) {
-                RED
-            } else if (36.0..60.0).contains(&fx) && (4.0..28.0).contains(&fy) {
-                YELLOW
-            } else if (34.0..60.0).contains(&fy) && (fx - 32.0).abs() <= (fy - 34.0) * 0.55 + 0.5 {
-                BLUE
-            } else {
-                BG
-            };
-            rgba[(y * N + x) * 4..][..4].copy_from_slice(&[c.r(), c.g(), c.b(), 255]);
-        }
-    }
-    egui::IconData { rgba, width: N as u32, height: N as u32 }
+    eframe::icon_data::from_png_bytes(include_bytes!("../../packaging/icons/d3rmis-256.png")).expect("embedded icon is a valid PNG")
 }

@@ -2,6 +2,7 @@
 
 use d3rmis_gui::{App, theme, worker};
 use eframe::egui;
+use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
@@ -41,7 +42,12 @@ fn main() -> eframe::Result {
         options,
         Box::new(|cc| {
             theme::install(&cc.egui_ctx);
-            Ok(Box::new(App::default()))
+            let mut app = App::default();
+            // A file passed by the launcher, "Open with", or the shell.
+            if let Some(path) = std::env::args_os().nth(1).map(PathBuf::from).filter(|p| p.is_file()) {
+                app.set_input(path);
+            }
+            Ok(Box::new(app))
         }),
     )
 }
