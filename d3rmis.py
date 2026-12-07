@@ -23,6 +23,11 @@ Design summary (see README.md for the full rationale and threat model):
 
 Only primitives from the `cryptography` package (OpenSSL) are used. No
 cryptographic algorithm is implemented here.
+
+This module implements format v1 only. The Rust d3rmis writes v2, which
+adds an inner SM4-GCM layer; `cryptography` does not offer SM4-GCM (and
+some OpenSSL builds, e.g. Fedora's, omit SM4 entirely). v2 files are
+recognised by their key commitment and reported, not decrypted.
 """
 
 from __future__ import annotations
@@ -169,6 +174,29 @@ def derive_keys(passphrase: bytearray, salt: bytes, params: KdfParams,
 
 def commitment(keys: Keys, salt: bytes) -> bytes:
     return hmac.new(keys.commit, DOMAIN + b"commit" + salt, hashlib.sha512).digest()
+
+
+def is_v2(passphrase: bytearray, salt: bytes, tag: bytes, params: KdfParams,
+          keyfile: bytes | None) -> bool:
+    """True if the header is a valid v2 (SM4 cascade) commitment.
+
+    Costs a second Argon2 run; only called after the v1 check failed.
+    Only HKDF and HMAC are needed, no SM4.
+    """
+    stretched = bytearray(Argon2id(
+        salt=salt, length=64, iterations=params.passes, lanes=params.lanes,
+        memory_cost=params.memory_mib * 1024, ad=DOMAIN + b"argon2id",
+    ).derive(bytes(passphrase)))
+    ikm = bytearray(stretched)
+    ikm += b"\x01" + keyfile if keyfile is not None else b"\x00"
+    try:
+        okm = HKDF(algorithm=hashes.SHA512(), length=128 + 16, salt=salt,
+                   info=b"d3rmis/v2/layer-keys").derive(bytes(ikm))
+        mac = hmac.new(okm[64:128], b"d3rmis/v2/commit" + salt, hashlib.sha512).digest()
+        return hmac.compare_digest(mac, tag)
+    finally:
+        wipe(stretched)
+        wipe(ikm)
 
 
 # ---------------------------------------------------------------------------
@@ -362,6 +390,9 @@ def decrypt_file(src_path: str, dst_path: str, passphrase: bytearray,
         salt, tag = header[:SALT_LEN], header[SALT_LEN:]
         keys = derive_keys(passphrase, salt, params, keyfile)
         if not hmac.compare_digest(commitment(keys, salt), tag):
+            if is_v2(passphrase, salt, tag, params, keyfile):
+                raise D3rmisError("this file uses format v2 (SM4-GCM layer), which this "
+                                  "Python implementation cannot decrypt; use the Rust d3rmis")
             raise D3rmisError(GENERIC_FAILURE)
         cascade = Cascade(keys, header)
 

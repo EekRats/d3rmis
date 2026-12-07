@@ -11,7 +11,7 @@ use std::process::ExitCode;
 use zeroize::Zeroizing;
 
 const USAGE: &str = "\
-d3rmis - paranoid cascade file encryption (AES-256-GCM + ChaCha20-Poly1305, Argon2id)
+d3rmis - paranoid cascade file encryption (SM4-GCM + AES-256-GCM + ChaCha20-Poly1305, Argon2id)
 
 USAGE:
     d3rmis encrypt <INPUT> [-o OUTPUT] [-k KEYFILE] [--kdf-memory MiB] [--kdf-passes N]

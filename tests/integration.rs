@@ -130,6 +130,28 @@ fn decrypts_python_fixtures() {
     e.assert_fails(e.dec_with(&fixture("py_nokey.d3r"), "fixture passphrase!", None, &WEAK));
 }
 
+/// A v2 file written by an earlier build. Guards the format against
+/// accidental changes (labels, layer order, key layout).
+#[test]
+fn decrypts_v2_fixture() {
+    let e = Env::new();
+    let plain = fs::read(fixture("plain.bin")).unwrap();
+    let kf = keyfile_digest(&fixture("key.bin")).unwrap();
+    let ct = fixture("rs_v2_keyfile.d3r");
+    assert_eq!(fs::metadata(&ct).unwrap().len(), ct_size(plain.len() as u64));
+    assert_eq!(e.dec_with(&ct, "fixture passphrase", Some(&kf), &WEAK).unwrap(), plain);
+    e.assert_fails(e.dec_with(&ct, "fixture passphrase", None, &WEAK));
+}
+
+#[test]
+#[ignore = "regenerates tests/fixtures/rs_v2_keyfile.d3r; run only after a deliberate format change"]
+fn regenerate_v2_fixture() {
+    let kf = keyfile_digest(&fixture("key.bin")).unwrap();
+    let dst = fixture("rs_v2_keyfile.d3r");
+    let _ = fs::remove_file(&dst);
+    encrypt_file(&fixture("plain.bin"), &dst, pw("fixture passphrase").as_ref(), &WEAK, Some(&kf), true).unwrap();
+}
+
 // --- confidentiality ------------------------------------------------------------
 #[test]
 fn no_plaintext_or_structure_leaks() {

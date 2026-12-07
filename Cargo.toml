@@ -2,7 +2,7 @@
 name = "d3rmis"
 version = "1.0.0"
 edition = "2024"
-description = "Paranoid cascade file encryption (AES-256-GCM + ChaCha20-Poly1305, Argon2id)"
+description = "Paranoid cascade file encryption (SM4-GCM + AES-256-GCM + ChaCha20-Poly1305, Argon2id)"
 license = "MIT OR Apache-2.0"
 publish = false
 
@@ -11,6 +11,7 @@ members = ["gui"]
 
 [dependencies]
 aes-gcm = { version = "0.11", default-features = false, features = ["aes", "alloc", "zeroize"] }
+sm4 = { version = "0.6", default-features = false, features = ["zeroize"] }
 chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc", "zeroize"] }
 argon2 = { version = "0.6", default-features = false, features = ["alloc", "zeroize", "parallel"] }
 hkdf = "0.13"
@@ -34,4 +35,9 @@ strip = true
 
 # Crypto deps optimised even in debug/test builds.
 [profile.dev.package."*"]
+opt-level = 3
+
+# The cipher and AEAD code is generic, so it is compiled inside this crate:
+# optimise it too, or debug/test builds run the crypto unoptimised.
+[profile.dev.package.d3rmis]
 opt-level = 3

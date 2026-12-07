@@ -185,6 +185,22 @@ class Integrity(Base):
         self.assert_fails(self.ct)
 
 
+class FormatV2(Base):
+    """Files from the Rust implementation (v2, SM4 layer) are recognised."""
+
+    FIXTURES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tests", "fixtures")
+
+    def test_v2_fixture_reported_not_decrypted(self):
+        kf = d.keyfile_digest(os.path.join(self.FIXTURES, "key.bin"))
+        ct = os.path.join(self.FIXTURES, "rs_v2_keyfile.d3r")
+        with self.assertRaisesRegex(d.D3rmisError, "format v2"):
+            self.dec(ct, passphrase="fixture passphrase", keyfile=kf)
+        # A wrong key still gets the generic message.
+        with self.assertRaises(d.D3rmisError) as cm:
+            self.dec(ct, passphrase="fixture passphrase")
+        self.assertEqual(str(cm.exception), d.GENERIC_FAILURE)
+
+
 class OutputSafety(Base):
     def test_never_overwrites(self):
         src = self.write("pt", b"data")

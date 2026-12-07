@@ -1,26 +1,31 @@
-//! The d3rmis v1 file format.
+//! The d3rmis file format (v2; v1 is still decrypted).
 //!
 //! ```text
 //! file   = salt[32] || commit[64] || chunk*
-//! chunk  = ChaCha20-Poly1305(k2, n, AES-256-GCM(k1, n, pt, aad), aad)
+//! chunk  = ChaCha20-Poly1305(k3, n, AES-256-GCM(k2, n, SM4-GCM(k1, n, pt, aad), aad), aad)   (v2)
+//!          ChaCha20-Poly1305(k3, n, AES-256-GCM(k2, n, pt, aad), aad)                        (v1)
 //! n      = counter as 11-byte big-endian || final-flag byte
 //! aad    = salt || commit
 //! stream = u64be(plaintext length) || plaintext || zeros, PADME-padded, 64 KiB chunks
 //! ```
 //!
 //! There is no magic, no version and no parameters: the file looks like
-//! uniformly random bytes.
+//! uniformly random bytes. The version is recognised by the key commitment:
+//! each version derives its keys and commitment under its own HKDF/HMAC
+//! labels, so only the right (passphrase, keyfile, version) verifies.
 
 use crate::output::SafeOutput;
 use crate::secret::SecretBuf;
 use crate::sys;
+use aes_gcm::aead::consts::U12;
 use aes_gcm::aead::{AeadInOut, KeyInit};
-use aes_gcm::Aes256Gcm;
-use argon2::{Algorithm, Argon2, AssociatedData, Block, ParamsBuilder, Version};
+use aes_gcm::{Aes256Gcm, AesGcm};
+use argon2::{Algorithm, Argon2, AssociatedData, Block, ParamsBuilder};
 use chacha20poly1305::ChaCha20Poly1305;
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha512};
+use sm4::Sm4;
 use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read};
@@ -35,15 +40,64 @@ pub const COMMIT_LEN: usize = 64;
 pub const HEADER_LEN: usize = SALT_LEN + COMMIT_LEN;
 pub const CHUNK: usize = 64 * 1024;
 pub const TAG_LEN: usize = 16;
-pub const LAYER_OVERHEAD: usize = 2 * TAG_LEN;
+/// Per-chunk overhead of the current format (v2): three AEAD tags.
+pub const LAYER_OVERHEAD: usize = 3 * TAG_LEN;
 pub const CT_CHUNK: usize = CHUNK + LAYER_OVERHEAD;
+/// The v1 format had two layers.
+pub const V1_LAYER_OVERHEAD: usize = 2 * TAG_LEN;
+pub const V1_CT_CHUNK: usize = CHUNK + V1_LAYER_OVERHEAD;
 pub const LEN_PREFIX: usize = 8;
 pub const MIN_PADDED: u64 = 4096;
 
+// The Argon2 and keyfile labels are shared by v1 and v2, so one Argon2 run
+// serves both when decrypting. Key expansion and commitment are versioned.
 const AD_ARGON2: &[u8] = b"d3rmis/v1/argon2id";
-const INFO_KEYS: &[u8] = b"d3rmis/v1/layer-keys";
 const DOMAIN_KEYFILE: &[u8] = b"d3rmis/v1/keyfile";
-const DOMAIN_COMMIT: &[u8] = b"d3rmis/v1/commit";
+
+/// On-disk format versions. Encryption always writes [`Version::CURRENT`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Version {
+    /// AES-256-GCM inside ChaCha20-Poly1305.
+    V1,
+    /// SM4-GCM inside AES-256-GCM inside ChaCha20-Poly1305.
+    V2,
+}
+
+impl Version {
+    pub const CURRENT: Version = Version::V2;
+    /// Tried in this order when decrypting.
+    const ALL: [Version; 2] = [Version::V2, Version::V1];
+
+    fn info_keys(self) -> &'static [u8] {
+        match self {
+            Version::V1 => b"d3rmis/v1/layer-keys",
+            Version::V2 => b"d3rmis/v2/layer-keys",
+        }
+    }
+    fn domain_commit(self) -> &'static [u8] {
+        match self {
+            Version::V1 => b"d3rmis/v1/commit",
+            Version::V2 => b"d3rmis/v2/commit",
+        }
+    }
+    fn key_len(self) -> usize {
+        match self {
+            Version::V1 => 128,
+            Version::V2 => 128 + SM4_KEY_LEN,
+        }
+    }
+    pub fn layer_overhead(self) -> usize {
+        match self {
+            Version::V1 => V1_LAYER_OVERHEAD,
+            Version::V2 => LAYER_OVERHEAD,
+        }
+    }
+    pub fn ct_chunk(self) -> usize {
+        CHUNK + self.layer_overhead()
+    }
+}
+
+const SM4_KEY_LEN: usize = 16;
 
 // --- KDF policy ------------------------------------------------------------
 pub const DEFAULT_MEMORY_MIB: u32 = 1024;
@@ -156,8 +210,9 @@ impl KdfParams {
     }
 }
 
-/// 128 bytes of key material in locked memory: AES key, ChaCha key, commit key.
-pub struct Keys(SecretBuf);
+/// Key material in locked memory: AES key, ChaCha key, commit key and
+/// (v2 only) SM4 key.
+pub struct Keys(SecretBuf, Version);
 
 impl Keys {
     fn aes(&self) -> &[u8] {
@@ -168,6 +223,9 @@ impl Keys {
     }
     fn commit(&self) -> &[u8] {
         &self.0.as_ref()[64..128]
+    }
+    fn sm4(&self) -> Option<&[u8]> {
+        (self.1 == Version::V2).then(|| &self.0.as_ref()[128..128 + SM4_KEY_LEN])
     }
 }
 
@@ -194,7 +252,9 @@ pub fn keyfile_digest(path: &Path) -> Result<SecretBuf> {
     Ok(out)
 }
 
-pub fn derive_keys(pass: &[u8], salt: &[u8], p: &KdfParams, keyfile: Option<&SecretBuf>) -> Result<Keys> {
+/// The version-independent part of key derivation: Argon2id over the
+/// passphrase, joined with the keyfile digest. The result is the HKDF input.
+pub fn stretch(pass: &[u8], salt: &[u8], p: &KdfParams, keyfile: Option<&SecretBuf>) -> Result<SecretBuf> {
     let kdf_err = |e: argon2::Error| Error::msg(format!("KDF error: {e}"));
     let params = ParamsBuilder::new()
         .m_cost(p.memory_mib * 1024)
@@ -204,7 +264,7 @@ pub fn derive_keys(pass: &[u8], salt: &[u8], p: &KdfParams, keyfile: Option<&Sec
         .data(AssociatedData::new(AD_ARGON2).map_err(kdf_err)?)
         .build()
         .map_err(kdf_err)?;
-    let argon = Argon2::new(Algorithm::Argon2id, Version::V0x13, params.clone());
+    let argon = Argon2::new(Algorithm::Argon2id, argon2::Version::V0x13, params.clone());
 
     // Allocate the Argon2 memory ourselves so we can fail gracefully and
     // wipe it afterwards (it holds data derived from the passphrase).
@@ -231,18 +291,27 @@ pub fn derive_keys(pass: &[u8], salt: &[u8], p: &KdfParams, keyfile: Option<&Sec
         }
         None => ikm.push(&[0]).map_err(cap_err)?,
     }
-    let mut okm = SecretBuf::zeroed(128);
+    Ok(ikm)
+}
+
+/// Expands the stretched secret into the independent layer keys of `v`.
+pub fn expand_keys(ikm: &SecretBuf, salt: &[u8], v: Version) -> Result<Keys> {
+    let mut okm = SecretBuf::zeroed(v.key_len());
     Hkdf::<Sha512>::new(Some(salt), ikm.as_ref())
-        .expand(INFO_KEYS, okm.as_mut())
+        .expand(v.info_keys(), okm.as_mut())
         .map_err(|_| Error::msg("HKDF error"))?;
-    Ok(Keys(okm))
+    Ok(Keys(okm, v))
+}
+
+pub fn derive_keys(pass: &[u8], salt: &[u8], p: &KdfParams, keyfile: Option<&SecretBuf>) -> Result<Keys> {
+    expand_keys(&stretch(pass, salt, p, keyfile)?, salt, Version::CURRENT)
 }
 
 type HmacSha512 = Hmac<Sha512>;
 
 fn commit_mac(keys: &Keys, salt: &[u8]) -> HmacSha512 {
     let mut m = <HmacSha512 as KeyInit>::new_from_slice(keys.commit()).expect("HMAC takes any key length");
-    m.update(DOMAIN_COMMIT);
+    m.update(keys.1.domain_commit());
     m.update(salt);
     m
 }
@@ -271,34 +340,53 @@ fn nonce(counter: u64, last: bool) -> [u8; 12] {
     n
 }
 
+/// SM4-GCM as specified in RFC 8998 (12-byte nonce, 16-byte tag), built
+/// from RustCrypto's generic GCM and SM4 block cipher.
+pub type Sm4Gcm = AesGcm<Sm4, U12>;
+
+/// Innermost to outermost: SM4-GCM (v2 only), AES-256-GCM, ChaCha20-Poly1305.
+///
+/// SM4 is innermost because its software implementation uses table
+/// lookups: on decryption it only ever sees data that both outer layers
+/// have already authenticated.
 struct Cascade {
-    inner: Aes256Gcm,
-    outer: ChaCha20Poly1305,
+    sm4: Option<Sm4Gcm>,
+    aes: Aes256Gcm,
+    chacha: ChaCha20Poly1305,
     aad: [u8; HEADER_LEN],
 }
 
 impl Cascade {
     fn new(keys: &Keys, aad: [u8; HEADER_LEN]) -> Self {
         Cascade {
-            inner: Aes256Gcm::new_from_slice(keys.aes()).expect("32-byte key"),
-            outer: ChaCha20Poly1305::new_from_slice(keys.chacha()).expect("32-byte key"),
+            sm4: keys.sm4().map(|k| Sm4Gcm::new_from_slice(k).expect("16-byte key")),
+            aes: Aes256Gcm::new_from_slice(keys.aes()).expect("32-byte key"),
+            chacha: ChaCha20Poly1305::new_from_slice(keys.chacha()).expect("32-byte key"),
             aad,
         }
     }
 
     fn seal(&self, counter: u64, last: bool, buf: &mut SecretBuf) -> Result<()> {
-        let n = nonce(counter, last);
-        self.inner
-            .encrypt_in_place(&n.into(), &self.aad, buf)
-            .and_then(|()| self.outer.encrypt_in_place(&n.into(), &self.aad, buf))
+        let n = nonce(counter, last).into();
+        let sm4 = |buf: &mut SecretBuf| match &self.sm4 {
+            Some(c) => c.encrypt_in_place(&n, &self.aad, buf),
+            None => Ok(()),
+        };
+        sm4(buf)
+            .and_then(|()| self.aes.encrypt_in_place(&n, &self.aad, buf))
+            .and_then(|()| self.chacha.encrypt_in_place(&n, &self.aad, buf))
             .map_err(|_| Error::msg("encryption failed"))
     }
 
     fn open(&self, counter: u64, last: bool, buf: &mut SecretBuf) -> Result<()> {
-        let n = nonce(counter, last);
-        self.outer
-            .decrypt_in_place(&n.into(), &self.aad, buf)
-            .and_then(|()| self.inner.decrypt_in_place(&n.into(), &self.aad, buf))
+        let n = nonce(counter, last).into();
+        self.chacha
+            .decrypt_in_place(&n, &self.aad, buf)
+            .and_then(|()| self.aes.decrypt_in_place(&n, &self.aad, buf))
+            .and_then(|()| match &self.sm4 {
+                Some(c) => c.decrypt_in_place(&n, &self.aad, buf),
+                None => Ok(()),
+            })
             .map_err(|_| generic())
     }
 }
@@ -419,24 +507,39 @@ pub fn decrypt_file_ctl(
 ) -> Result<()> {
     params.check(allow_weak_kdf)?;
     let (mut f, size) = open_regular(src)?;
-    let min_size = HEADER_LEN as u64 + MIN_PADDED + LAYER_OVERHEAD as u64;
-    if size < min_size {
+    let min_size = |v: Version| HEADER_LEN as u64 + MIN_PADDED + v.layer_overhead() as u64;
+    if size < min_size(Version::V1) {
         return Err(generic());
     }
     let mut header = [0u8; HEADER_LEN];
     f.read_exact(&mut header).map_err(|_| generic())?;
     let (salt, tag) = header.split_at(SALT_LEN);
     ctl.report(Progress::DerivingKey);
-    let keys = derive_keys(pass, salt, params, keyfile)?;
+    let ikm = stretch(pass, salt, params, keyfile)?;
     ctl.check()?;
     // Key commitment, checked in constant time before anything is decrypted.
-    commit_mac(&keys, salt).verify_slice(tag).map_err(|_| generic())?;
+    // It also identifies the format version.
+    let mut found = None;
+    for v in Version::ALL {
+        let keys = expand_keys(&ikm, salt, v)?;
+        if commit_mac(&keys, salt).verify_slice(tag).is_ok() {
+            found = Some(keys);
+            break;
+        }
+    }
+    drop(ikm);
+    let keys = found.ok_or_else(generic)?;
+    let version = keys.1;
+    if size < min_size(version) {
+        return Err(generic());
+    }
     let cascade = Cascade::new(&keys, header);
+    let (ct_chunk, overhead) = (version.ct_chunk(), version.layer_overhead());
 
     let body = size - HEADER_LEN as u64;
-    let chunks = body.div_ceil(CT_CHUNK as u64);
-    let last_len = (body - (chunks - 1) * CT_CHUNK as u64) as usize;
-    if last_len <= LAYER_OVERHEAD {
+    let chunks = body.div_ceil(ct_chunk as u64);
+    let last_len = (body - (chunks - 1) * ct_chunk as u64) as usize;
+    if last_len <= overhead {
         return Err(generic());
     }
 
@@ -448,7 +551,7 @@ pub fn decrypt_file_ctl(
         ctl.report(Progress::Processing { done: counter, total: chunks });
         let last = counter == chunks - 1;
         buf.clear();
-        read_into(&mut f, &mut buf, if last { last_len } else { CT_CHUNK }).map_err(|_| generic())?;
+        read_into(&mut f, &mut buf, if last { last_len } else { ct_chunk }).map_err(|_| generic())?;
         cascade.open(counter, last, &mut buf)?;
         padded_total += buf.len() as u64;
         let mut pt = buf.as_ref();
@@ -474,4 +577,51 @@ pub fn decrypt_file_ctl(
     }
     ctl.report(Progress::Processing { done: chunks, total: chunks });
     out.commit()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hex(s: &str) -> Vec<u8> {
+        let s: String = s.split_whitespace().collect();
+        (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+    }
+
+    /// RFC 8998, Appendix A.1: the SM4-GCM layer must match the standard.
+    #[test]
+    fn sm4_gcm_rfc8998_vector() {
+        let key = hex("0123456789ABCDEFFEDCBA9876543210");
+        let iv = hex("00001234567800000000ABCD");
+        let aad = hex("FEEDFACEDEADBEEFFEEDFACEDEADBEEFABADDAD2");
+        let pt = hex(
+            "AAAAAAAAAAAAAAAABBBBBBBBBBBBBBBB CCCCCCCCCCCCCCCCDDDDDDDDDDDDDDDD
+             EEEEEEEEEEEEEEEEFFFFFFFFFFFFFFFF EEEEEEEEEEEEEEEEAAAAAAAAAAAAAAAA",
+        );
+        let expected = hex(
+            "17F399F08C67D5EE19D0DC9969C4BB7D 5FD46FD3756489069157B282BB200735
+             D82710CA5C22F0CCFA7CBF93D496AC15 A56834CBCF98C397B4024A2691233B8D
+             83DE3541E4C2B58177E065A9BF7B62EC",
+        );
+        let c = Sm4Gcm::new_from_slice(&key).unwrap();
+        let nonce: [u8; 12] = iv.try_into().unwrap();
+        let mut buf = SecretBuf::with_capacity(pt.len() + TAG_LEN);
+        buf.push(&pt).unwrap();
+        c.encrypt_in_place(&nonce.into(), &aad, &mut buf).unwrap();
+        assert_eq!(buf.as_ref(), &expected[..]);
+        c.decrypt_in_place(&nonce.into(), &aad, &mut buf).unwrap();
+        assert_eq!(buf.as_ref(), &pt[..]);
+    }
+
+    #[test]
+    fn versions_derive_unrelated_keys() {
+        let ikm = SecretBuf::from_slice(&[7u8; 65]);
+        let salt = [1u8; SALT_LEN];
+        let (k1, k2) = (expand_keys(&ikm, &salt, Version::V1).unwrap(), expand_keys(&ikm, &salt, Version::V2).unwrap());
+        assert_ne!(k1.aes(), k2.aes());
+        assert_ne!(k1.commit(), k2.commit());
+        assert!(k1.sm4().is_none() && k2.sm4().is_some());
+        let (t1, t2) = (commit_mac(&k1, &salt).finalize().into_bytes(), commit_mac(&k2, &salt).finalize().into_bytes());
+        assert_ne!(t1, t2);
+    }
 }
